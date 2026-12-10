@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily maintenance agents at 12:17 UTC
+
+[Timer]
+Unit=uos-daily-maintenance.service
+OnCalendar=*-*-* 12:17:00 UTC
+Persistent=true
+RandomizedDelaySec=0
+
+[Install]
+WantedBy=timers.target

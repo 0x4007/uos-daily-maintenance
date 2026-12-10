@@ -1,0 +1,14 @@
+# Local runtime state when UOS_DAILY_STATE points into a checkout.
+.env
+.env.*
+runs/
+work/
+ntfy/
+sentinel/
+orchestrator-chain.tsv
+orchestrator-chain.tsv.tmp.*
+aa-ranking.json
+model-health.json
+*.lock
+*.tmp
+workers/
