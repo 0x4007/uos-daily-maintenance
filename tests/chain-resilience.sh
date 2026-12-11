@@ -29,9 +29,30 @@ exit 1
 SH2
 chmod +x "$FAKE_SKILL/scripts/run-orchestrator.sh"
 
+GATEWAY_SKILL="$TMP/gateway-skill"
+mkdir -p "$GATEWAY_SKILL/scripts"
+cp /home/codex/.codex/skills/intelligence-orchestrator/aliases.tsv "$GATEWAY_SKILL/aliases.tsv"
+cp /home/codex/.codex/skills/intelligence-orchestrator/static-chain.tsv "$GATEWAY_SKILL/static-chain.tsv"
+cat > "$GATEWAY_SKILL/scripts/resolve-chain.ts" <<'TS'
+console.log(JSON.stringify({
+  source: "gateway",
+  backup_source: "live",
+  gateway_orchestrator: true,
+  chain: [
+    { model: "ubiquity/orchestrator", effort: "medium", note: "gateway orchestrator; backup=live" },
+    { model: "gpt-6.2-astra", effort: "medium", note: "aa=62.19" }
+  ]
+}));
+TS
+cat > "$GATEWAY_SKILL/scripts/run-orchestrator.sh" <<'SH2'
+#!/usr/bin/env bash
+exit 1
+SH2
+chmod +x "$GATEWAY_SKILL/scripts/run-orchestrator.sh"
+
 resolve_case() {
-  local state=$1
-  UOS_DAILY_STATE="$state" INTELLIGENCE_ORCHESTRATOR_SKILL_DIR="$FAKE_SKILL" \
+  local state=$1 skill=${2:-$FAKE_SKILL}
+  UOS_DAILY_STATE="$state" INTELLIGENCE_ORCHESTRATOR_SKILL_DIR="$skill" \
     bash -c '
       set -euo pipefail
       source "$1/lib.sh"
@@ -43,16 +64,26 @@ resolve_case() {
 # A fresh previous chain is used, filtered to the skill's explicit model set.
 state="$TMP/cache-state"
 mkdir -p "$state"
-printf 'gpt-6.2-astra\tmedium\tcached\nclaude-opus-5-5\tmedium\tcached-2\nunknown-model\tmedium\tfiltered\n' \
+printf 'ubiquity/orchestrator\tmedium\tcached-gateway\ngpt-6.2-astra\tmedium\tcached\nclaude-opus-5-5\tmedium\tcached-2\nunknown-model\tmedium\tfiltered\n' \
   > "$state/orchestrator-chain.tsv"
 touch -d '14 hours ago' "$state/orchestrator-chain.tsv"
 result="$(resolve_case "$state")"
 IFS='|' read -r source reason chain <<< "$result"
 [ "$source" = "cache" ] || fail "catalog failure source=$source, expected cache"
 case "$reason" in *'gateway catalog failed'*) ;; *) fail "cache reason lost the resolver failure: $reason" ;; esac
-[ "$chain" = "gpt-6.2-astra:medium,claude-opus-5-5:medium" ] \
+[ "$chain" = "ubiquity/orchestrator:medium,gpt-6.2-astra:medium,claude-opus-5-5:medium" ] \
   || fail "cache chain=$chain"
 echo "PASS catalog failure -> source=cache chain=$chain"
+
+# A gateway resolver report keeps the gateway source and its ranked backup.
+state="$TMP/gateway-state"
+mkdir -p "$state"
+result="$(resolve_case "$state" "$GATEWAY_SKILL")"
+IFS='|' read -r source reason chain <<< "$result"
+[ "$source" = "gateway" ] || fail "gateway report source=$source"
+case "$reason" in *'gateway orchestrator'*'live ranking'*) ;; *) fail "gateway reason=$reason" ;; esac
+[ "$chain" = "ubiquity/orchestrator:medium,gpt-6.2-astra:medium" ] || fail "gateway chain=$chain"
+echo "PASS gateway report -> source=gateway chain=$chain"
 
 # No chain file falls back to static.
 state="$TMP/no-cache-state"
@@ -63,6 +94,23 @@ IFS='|' read -r source reason chain <<< "$result"
 [ "$chain" = "claude-fable-5-2:medium,gemini-4-neon:medium,gpt-6.2-astra:medium" ] \
   || fail "no-cache chain=$chain"
 echo "PASS no cache -> source=static"
+
+# The client-side display also caps an oversized gateway-orchestrator skip.
+state="$TMP/gateway-cap-state"
+mkdir -p "$state"
+first_seen="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+until_long="$(date -u -d '+6 hours' +%Y-%m-%dT%H:%M:%SZ)"
+printf '{"version":1,"models":[{"model":"ubiquity/orchestrator","failure_class":"rate_limit","first_seen":"%s","until":"%s"}]}\n' \
+  "$first_seen" "$until_long" > "$state/model-health.json"
+cap_json="$(UOS_DAILY_STATE="$state" UOS_DAILY_RESOLVED_CHAIN='ubiquity/orchestrator:medium,second-model:medium' \
+  UOS_DAILY_RESOLVED_CHAIN_SOURCE='gateway' bash -c 'source "$1/lib.sh"; orchestrator_effective_chain_json' _ "$ROOT")"
+jq -e '.[0].model == "ubiquity/orchestrator" and .[0].health == "skipped" and (.[0].health_skip | startswith("skipped: rate_limit until "))' \
+  <<< "$cap_json" >/dev/null || fail "display did not cap gateway skip: $cap_json"
+capped_until="$(jq -r '.[0].health_skip' <<< "$cap_json" | sed 's/^skipped: rate_limit until //')"
+capped_delta=$(( $(date -u -d "$capped_until" +%s) - $(date -u -d "$first_seen" +%s) ))
+[ "$capped_delta" -ge 890 ] && [ "$capped_delta" -le 910 ] \
+  || fail "display gateway cap=${capped_delta}s"
+echo "PASS display caps gateway skip at ${capped_delta}s"
 
 # A chain older than 36 hours is not used.
 state="$TMP/stale-state"
@@ -191,5 +239,22 @@ summary="$(find "$state/runs" -name summary.json -print | head -n 1)"
 jq -e '.orchestrator_effective_chain[0].health == "skipped" and (.orchestrator_effective_chain[0].health_skip | startswith("skipped: rate_limit until ")) and .orchestrator_effective_chain[1].health == "available"' \
   "$summary" >/dev/null || { jq . "$summary" >&2; fail "summary effective chain lacks skip"; }
 echo "PASS journal and summary report effective chain with skips"
+
+# Gateway source is carried into the journal line and summary.
+gateway_state="$TMP/gateway-report-state"
+mkdir -p "$gateway_state"
+UOS_DAILY_STATE="$gateway_state" \
+INTELLIGENCE_ORCHESTRATOR_SKILL_DIR="$GATEWAY_SKILL" \
+UOS_DAILY_ALERTS_BASE_URL="http://127.0.0.1:$(cat "$TMP/alerts.port")" \
+CODEX_BIN="$TMP/codex" \
+  bash "$ROOT/run.sh" --dry-run --only ntfy-alerts > "$TMP/gateway-dry-run.out" 2>&1 \
+  || { cat "$TMP/gateway-dry-run.out" >&2; fail "gateway dry-run failed"; }
+grep -q 'orchestrator chain source=gateway chain=ubiquity/orchestrator:medium,gpt-6.2-astra:medium' \
+  "$TMP/gateway-dry-run.out" || { cat "$TMP/gateway-dry-run.out" >&2; fail "gateway journal line missing"; }
+gateway_summary="$(find "$gateway_state/runs" -name summary.json -print | head -n 1)"
+[ -n "$gateway_summary" ] || fail "gateway dry-run summary missing"
+jq -e '.orchestrator_chain_source == "gateway" and .orchestrator_chain[0].model == "ubiquity/orchestrator" and .orchestrator_chain[0].effort == "medium"' \
+  "$gateway_summary" >/dev/null || { jq . "$gateway_summary" >&2; fail "gateway summary source/chain missing"; }
+echo "PASS gateway source in journal and summary"
 
 printf 'chain-resilience tests: PASS\n'
