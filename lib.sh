@@ -22,6 +22,8 @@ ORCHESTRATOR_CHAIN_FILE="$STATE/orchestrator-chain.tsv"
 ORCHESTRATOR_CACHE_FILE="$STATE/aa-ranking.json"
 ORCHESTRATOR_RESOLVE_SECONDS=90
 ORCHESTRATOR_CHAIN_CACHE_MAX_AGE_SECONDS=129600
+GATEWAY_ORCHESTRATOR_MODEL="ubiquity/orchestrator"
+GATEWAY_ORCHESTRATOR_MAX_HEALTH_SECONDS=900
 
 # Required static fallback when the skill is missing or the resolver has no
 # usable Artificial Analysis ranking. The skill owns the reusable logic.
@@ -93,7 +95,18 @@ read_model_health_json() {
       (.until | type == "string" and test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"))
     )
   ' <<< "$raw" >/dev/null 2>&1; then
-    printf '%s' "$raw"
+    printf '%s' "$raw" | jq -c \
+      --arg gateway "$GATEWAY_ORCHESTRATOR_MODEL" \
+      --argjson cap "$GATEWAY_ORCHESTRATOR_MAX_HEALTH_SECONDS" '
+        .models |= map(
+          if .model == $gateway then
+            .until = ([
+              (.until | try fromdateiso8601 catch 0),
+              ((.first_seen | try fromdateiso8601 catch 0) + $cap)
+            ] | min | strftime("%Y-%m-%dT%H:%M:%SZ"))
+          else . end
+        )
+      '
   else
     log_warning "ignoring malformed $MODEL_HEALTH_FILE"
     printf '%s' "$empty"
@@ -163,6 +176,7 @@ load_cached_orchestrator_chain() {
     done < "$ORCHESTRATOR_SKILL_DIR/static-chain.tsv"
   fi
   [ "${#allowed[@]}" -gt 0 ] || return 1
+  allowed["$GATEWAY_ORCHESTRATOR_MODEL"]=1
 
   while IFS=$'\t' read -r model effort note || [ -n "${model:-}" ]; do
     model="${model%$'\r'}"; effort="${effort%$'\r'}"; note="${note%$'\r'}"
@@ -197,7 +211,7 @@ use_cached_chain_or_static() {
 # chain file atomically; on any failure, reuse the last good chain when it is
 # at most 36 hours old, then fall back to the static chain.
 resolve_orchestrator_chain() {
-  local report rc reason source cache_age line model effort note had_errexit=0
+  local report rc reason source backup_source cache_age line model effort note had_errexit=0
   local -a parsed=() notes=()
 
   if [ -n "${UOS_DAILY_ORCHESTRATOR_CHAIN:-}" ]; then
@@ -264,6 +278,23 @@ resolve_orchestrator_chain() {
   ORCHESTRATOR_CHAIN_NOTES=("${notes[@]}")
   source="$(jq -r '.source // "live"' <<< "$report")"
   case "$source" in
+    gateway)
+      ORCHESTRATOR_CHAIN_SOURCE="gateway"
+      backup_source="$(jq -r '.backup_source // "static"' <<< "$report")"
+      case "$backup_source" in
+        live)
+          backup_source="live ranking"
+          ;;
+        cache)
+          cache_age="$(jq -r '.cache_age_seconds // 0 | floor' <<< "$report")"
+          backup_source="cached ranking (${cache_age}s old)"
+          ;;
+        static)
+          backup_source="static chain"
+          ;;
+      esac
+      ORCHESTRATOR_CHAIN_REASON="gateway orchestrator; ${backup_source} backup"
+      ;;
     cache)
       ORCHESTRATOR_CHAIN_SOURCE="cache"
       cache_age="$(jq -r '.cache_age_seconds // 0 | floor' <<< "$report")"
